@@ -1,75 +1,47 @@
-//! SigmaOS-repository-signing — CLI over the persistent repository store.
+//! SigmaOS-repository-signing — APT repo metadata signing CLI.
 //!
 //! Commands:
-//!   repository add <id> <name> [kind] [detail]
-//!   repository list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_REPO_SIGNING_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/repository-signing.db` (default `~/.local/state/...`).
+//!   keygen <name> <email>      — generate a signing key (batch, no passphrase)
+//!   keys [--secret]            — list keys (fingerprint + uid)
+//!   sign <Release-file> <key>  — produce InRelease + Release.gpg beside it
+//!   verify <dir>               — verify InRelease and Release.gpg in dir
+//!   verify-file <sig> [data]   — verify an arbitrary signature
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use repository_signing::{Event, Repository, RepositorySigning};
+use repository_signing::{
+    generate_key, list_keys, sign_release, verify_file, verify_inrelease, verify_release_gpg,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("repository-signing: {msg}");
+    eprintln!("sigmaos-repo-sign: {msg}");
     ExitCode::FAILURE
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: repository-signing [--store PATH] <command>\n\
+        "usage: sigmaos-repo-sign <command>\n\
          \n\
          commands:\n\
-         \x20 repository add <id> <name> [kind] [detail]\n\
-         \x20 repository list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 keygen <name> <email>\n\
+         \x20 keys [--secret]\n\
+         \x20 sign <Release-file> <key-id-or-uid>\n\
+         \x20 verify <repo-dir>\n\
+         \x20 verify-file <signature> [signed-data]"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_REPO_SIGNING_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/repository-signing.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/repository-signing.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("repository-signing.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
+fn show_verification(label: &str, v: &repository_signing::Verification) -> bool {
+    if v.good {
+        println!("{label}: GOOD {}", v.key.as_deref().unwrap_or(""));
+        true
+    } else {
+        println!("{label}: BAD/UNTRUSTED");
+        println!("{}", v.summary);
+        false
     }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn main() -> ExitCode {
@@ -77,88 +49,94 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some((cmd, rest)) = args.split_first() else {
+        usage();
     };
-    let mut store = match RepositorySigning::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "repository" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_repository(Repository {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match cmd.as_str() {
+        "keygen" => {
+            let (Some(name), Some(email)) = (rest.first(), rest.get(1)) else {
+                return fail("usage: keygen <name> <email>");
+            };
+            match generate_key(name, email) {
+                Ok(fpr) if !fpr.is_empty() => {
+                    println!("key generated: {fpr}");
+                    ExitCode::SUCCESS
+                }
+                Ok(_) => fail("key generated but fingerprint not found"),
+                Err(e) => fail(e),
+            }
+        }
+        "keys" => {
+            let secret = rest.iter().any(|a| a == "--secret");
+            match list_keys(secret) {
+                Ok(keys) => {
+                    for (fpr, uid) in &keys {
+                        println!("{fpr}  {uid}");
+                    }
+                    if keys.is_empty() {
+                        println!("no keys");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "sign" => {
+            let (Some(release), Some(key)) = (rest.first(), rest.get(1)) else {
+                return fail("usage: sign <Release-file> <key>");
+            };
+            match sign_release(Path::new(release), key) {
+                Ok(()) => {
+                    let dir = Path::new(release).parent().unwrap_or(Path::new("."));
+                    println!("signed: {}", dir.join("InRelease").display());
+                    println!("signed: {}", dir.join("Release.gpg").display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "verify" => {
+            let Some(dir) = rest.first() else {
+                return fail("usage: verify <repo-dir>");
+            };
+            let dir = Path::new(dir);
+            let mut ok = true;
+            match verify_inrelease(dir) {
+                Ok(v) => ok &= show_verification("InRelease", &v),
+                Err(e) => {
+                    println!("InRelease: {e}");
+                    ok = false;
                 }
             }
-            Some("list") => {
-                for m in store.repositorys() {
-                    println!("{}\t{}\t{}\t{}", m.id, m.name, m.kind, m.detail);
+            match verify_release_gpg(dir) {
+                Ok(v) => ok &= show_verification("Release.gpg", &v),
+                Err(e) => {
+                    println!("Release.gpg: {e}");
+                    ok = false;
                 }
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+        }
+        "verify-file" => {
+            let Some(sig) = rest.first() else {
+                return fail("usage: verify-file <signature> [signed-data]");
+            };
+            let extra: Vec<String> = rest.get(1).map(|d| vec![d.clone()]).unwrap_or_default();
+            match verify_file(Path::new(sig), &extra) {
+                Ok(v) => {
+                    if show_verification(sig, &v) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
                 }
+                Err(e) => fail(e),
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("repositorys: {}", store.repository_count());
-            println!("events: {}", store.event_count());
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

@@ -1,244 +1,262 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-repository-signing: repository signing component model.
+//! SigmaOS-repository-signing: APT repository metadata signing.
 //!
-//! Real implementation: repositorys, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Real implementation over GnuPG: produces `InRelease` (clearsigned
+//! `Release`) and `Release.gpg` (detached armored signature), verifies
+//! both forms, and lists secret/public keys. Mirrors the Debian archive
+//! signing workflow (`apt-secure`).
+//!
+//! Binary is `SIGMAOS_GPG` or `gpg`; keyring via `GNUPGHOME`.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::io;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
+/// A verified signature result.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Repository {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+pub struct Verification {
+    /// `Good` when gpg reported a good signature.
+    pub good: bool,
+    /// Signing key fingerprint/id when parsed.
+    pub key: Option<String>,
+    /// gpg's status output summary.
+    pub summary: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+fn gpg_bin() -> String {
+    std::env::var("SIGMAOS_GPG")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "gpg".to_string())
 }
 
-#[derive(Debug)]
-pub enum RepositorySigningError {
-    EmptyRepositoryName,
-    DuplicateRepository(String),
-    EmptyEventSubject,
-    /// Filesystem failure during store persistence.
-    Io(std::io::Error),
-    /// A malformed line in the store file (1-based line number).
-    CorruptLine(usize),
+fn run_gpg(args: &[String]) -> io::Result<std::process::Output> {
+    Command::new(gpg_bin())
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
 }
 
-impl fmt::Display for RepositorySigningError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyRepositoryName => write!(f, "repository name must not be empty"),
-            Self::DuplicateRepository(id) => write!(f, "duplicate repository {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
+/// Validate a key spec: fingerprint hex (>= 8 chars) or anything gpg
+/// accepts as `--local-user` (we only reject empty/control chars).
+pub fn valid_key_spec(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 256 && !key.chars().any(|c| c.is_control())
 }
 
-impl std::error::Error for RepositorySigningError {}
+/// Sign `release_path` producing `InRelease` and `Release.gpg` next to
+/// it (the Debian apt-secure layout).
+pub fn sign_release(release: &Path, key: &str) -> io::Result<()> {
+    if !valid_key_spec(key) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid signing key spec",
+        ));
+    }
+    if !release.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{}: no such file", release.display()),
+        ));
+    }
+    let dir = release.parent().unwrap_or(Path::new("."));
+    let inrelease = dir.join("InRelease");
+    let release_gpg = dir.join("Release.gpg");
 
-pub struct RepositorySigning {
-    pub name: String,
-    repositorys: BTreeMap<String, Repository>,
-    events: BTreeMap<String, Event>,
+    // InRelease: clearsigned copy of Release.
+    let out = run_gpg(&[
+        "--yes".into(),
+        "--batch".into(),
+        "--pinentry-mode".into(),
+        "loopback".into(),
+        format!("--local-user={key}"),
+        "--output".into(),
+        inrelease.display().to_string(),
+        "--clearsign".into(),
+        release.display().to_string(),
+    ])?;
+    if !out.status.success() {
+        return Err(gpg_err("clearsign", &out));
+    }
+    // Release.gpg: detached armored signature over Release.
+    let out = run_gpg(&[
+        "--yes".into(),
+        "--batch".into(),
+        "--pinentry-mode".into(),
+        "loopback".into(),
+        format!("--local-user={key}"),
+        "--output".into(),
+        release_gpg.display().to_string(),
+        "--detach-sign".into(),
+        "--armor".into(),
+        release.display().to_string(),
+    ])?;
+    if !out.status.success() {
+        return Err(gpg_err("detach-sign", &out));
+    }
+    Ok(())
 }
 
-impl RepositorySigning {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            repositorys: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
+fn gpg_err(op: &str, out: &std::process::Output) -> io::Error {
+    io::Error::other(format!(
+        "gpg {op} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
 
-    pub fn add_repository(&mut self, item: Repository) -> Result<(), RepositorySigningError> {
-        if item.name.trim().is_empty() {
-            return Err(RepositorySigningError::EmptyRepositoryName);
-        }
-        let id = item.id.clone();
-        if self.repositorys.contains_key(&id) {
-            return Err(RepositorySigningError::DuplicateRepository(id.clone()));
-        }
-        self.repositorys.insert(id, item);
-        Ok(())
-    }
+/// Verify `InRelease` (clearsigned) in `dir`.
+pub fn verify_inrelease(dir: &Path) -> io::Result<Verification> {
+    verify_file(&dir.join("InRelease"), &[])
+}
 
-    pub fn repository_count(&self) -> usize {
-        self.repositorys.len()
-    }
+/// Verify `Release.gpg` against `Release` in `dir`.
+pub fn verify_release_gpg(dir: &Path) -> io::Result<Verification> {
+    verify_file(
+        &dir.join("Release.gpg"),
+        &[dir.join("Release").display().to_string()],
+    )
+}
 
-    pub fn get_repository(&self, id: &str) -> Option<&Repository> {
-        self.repositorys.get(id)
+/// Verify a signature file. `extra` are additional args (e.g. the signed
+/// data file for detached sigs).
+pub fn verify_file(sig: &Path, extra: &[String]) -> io::Result<Verification> {
+    if !sig.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{}: no such file", sig.display()),
+        ));
     }
+    // gpg --verify expects signature first, then signed data.
+    let mut args = vec![
+        "--verify".to_string(),
+        "--status-fd".to_string(),
+        "1".to_string(),
+        "--logger-fd".to_string(),
+        "2".to_string(),
+        sig.display().to_string(),
+    ];
+    args.extend(extra.iter().cloned());
+    let out = run_gpg(&args)?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let good = stdout.contains("[GNUPG:] VALIDSIG") || stderr.contains("Good signature");
+    let key = stdout
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("[GNUPG:] VALIDSIG ")
+                .map(|r| r.split_whitespace().next().unwrap_or("").to_string())
+        })
+        .filter(|s| !s.is_empty());
+    Ok(Verification {
+        good,
+        key,
+        summary: format!("{}{}", stdout.trim(), stderr.trim()),
+    })
+}
 
-    pub fn add_event(&mut self, event: Event) -> Result<(), RepositorySigningError> {
-        if event.subject.trim().is_empty() {
-            return Err(RepositorySigningError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
+/// List keys: returns `(fingerprint, uid)` pairs from
+/// `gpg --list-keys --with-colons`.
+pub fn list_keys(secret: bool) -> io::Result<Vec<(String, String)>> {
+    let mut args = vec!["--list-keys".to_string(), "--with-colons".to_string()];
+    if secret {
+        args = vec![
+            "--list-secret-keys".to_string(),
+            "--with-colons".to_string(),
+        ];
     }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
+    let out = run_gpg(&args)?;
+    if !out.status.success() {
+        return Ok(Vec::new());
     }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-
-    /// Iterate over stored repositorys in id order.
-    pub fn repositorys(&self) -> impl Iterator<Item = &Repository> {
-        self.repositorys.values()
-    }
-
-    /// Iterate over recorded events in id order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist repositorys and events to `path` in a tab-separated text
-    /// format. Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for m in self.repositorys.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&m.id),
-                flat(&m.name),
-                flat(&m.kind),
-                flat(&m.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load repositorys and events previously written by
-    /// [`RepositorySigning::save_to`]. A missing file yields an empty store;
-    /// malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, RepositorySigningError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(RepositorySigningError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || RepositorySigningError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_repository(Repository {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+    // fpr lines give fingerprint; following uid line gives identity.
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut keys = Vec::new();
+    let mut cur_fpr: Option<String> = None;
+    for line in text.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        match f.first().copied() {
+            Some("fpr") if f.len() > 9 => {
+                cur_fpr = Some(f[9].to_string());
             }
+            Some("uid") if f.len() > 9 => {
+                if let Some(fp) = cur_fpr.take() {
+                    keys.push((fp, f[9].to_string()));
+                }
+            }
+            _ => {}
         }
-        Ok(store)
     }
+    Ok(keys)
+}
+
+/// Generate a quick test signing key (batch mode, no passphrase).
+/// Used by `keygen` CLI and tests. Returns fingerprint.
+pub fn generate_key(name: &str, email: &str) -> io::Result<String> {
+    let batch = format!(
+        "Key-Type: RSA\nKey-Length: 2048\nName-Real: {name}\nName-Email: {email}\nExpire-Date: 0\n%no-protection\n%commit\n"
+    );
+    let mut child = Command::new(gpg_bin())
+        .args(["--batch", "--pinentry-mode", "loopback", "--gen-key"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    use std::io::Write;
+    child.stdin.as_mut().unwrap().write_all(batch.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(gpg_err("gen-key", &out));
+    }
+    // Find the fingerprint via --with-colons list-secret-keys.
+    let keys = list_keys(true)?;
+    Ok(keys
+        .iter()
+        .find(|(_, uid)| uid.contains(email))
+        .map(|(f, _)| f.clone())
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_repository(id: &str, name: &str) -> Repository {
-        Repository {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn key_spec_validation() {
+        assert!(valid_key_spec("A1B2C3D4"));
+        assert!(valid_key_spec("test@example.com"));
+        assert!(!valid_key_spec(""));
+        assert!(!valid_key_spec("bad\nkey"));
+    }
+
+    #[test]
+    fn sign_and_verify_roundtrip() {
+        if Command::new(gpg_bin()).arg("--version").output().is_err() {
+            eprintln!("gpg not available, skipping");
+            return;
         }
-    }
+        let dir = std::env::temp_dir().join(format!("siggpg-{}", std::process::id()));
+        let gnupg = dir.join("gnupg");
+        std::fs::create_dir_all(&gnupg).unwrap();
+        std::env::set_var("GNUPGHOME", &gnupg);
+        let email = format!("test-{}@example.com", std::process::id());
+        let fpr = generate_key("SigmaOS Test", &email).expect("gen-key");
+        assert!(!fpr.is_empty(), "no fingerprint returned");
 
-    #[test]
-    fn test_create() {
-        let m = RepositorySigning::new("RepositorySigning");
-        assert_eq!(m.name, "RepositorySigning");
-        assert_eq!(m.repository_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
+        // Write a Release file and sign it.
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let release = repo.join("Release");
+        std::fs::write(&release, "SHA256:\n abc123  Packages\n").unwrap();
+        sign_release(&release, &fpr).unwrap();
+        assert!(repo.join("InRelease").is_file());
+        assert!(repo.join("Release.gpg").is_file());
 
-    #[test]
-    fn test_add_repository() {
-        let mut m = RepositorySigning::new("RepositorySigning");
-        m.add_repository(sample_repository("a1", "Alpha")).unwrap();
-        assert_eq!(m.repository_count(), 1);
-        assert!(m.get_repository("a1").is_some());
-    }
+        let v1 = verify_inrelease(&repo).unwrap();
+        assert!(v1.good, "InRelease verify failed: {}", v1.summary);
+        let v2 = verify_release_gpg(&repo).unwrap();
+        assert!(v2.good, "Release.gpg verify failed: {}", v2.summary);
 
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = RepositorySigning::new("RepositorySigning");
-        assert!(m.add_repository(sample_repository("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = RepositorySigning::new("RepositorySigning");
-        m.add_repository(sample_repository("x", "One")).unwrap();
-        assert!(m.add_repository(sample_repository("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = RepositorySigning::new("RepositorySigning");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        std::env::remove_var("GNUPGHOME");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
