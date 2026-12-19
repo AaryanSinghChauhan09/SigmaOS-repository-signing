@@ -1,6 +1,6 @@
 ---
 name: sigmaos-repository-signing-maintenance
-description: Maintain SigmaOS-repository-signing (system): Repository Signing
+description: "Maintain SigmaOS-repository-signing (system): Repository Signing"
 ---
 
 # SigmaOS-repository-signing Maintenance & Parity Skill
