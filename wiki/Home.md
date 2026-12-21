@@ -4,7 +4,7 @@ Repository Signing
 
 ## Overview
 
-`SigmaOS-repository-signing` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-repository-signing` — Repository Signing. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
