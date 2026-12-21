@@ -7,7 +7,7 @@ description = "Repository Signing"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-repository-signing"]
 depends_on = []
 
 [maturity]
