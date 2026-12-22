@@ -1,10 +1,10 @@
 # SigmaOS-repository-signing
 
-Repository Signing
+APT repository metadata signing.
 
 ## Overview
 
-`SigmaOS-repository-signing` — Repository Signing. It follows the fleet-wide
+`SigmaOS-repository-signing` — APT repository metadata signing.. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

@@ -1,6 +1,6 @@
 # SigmaOS-repository-signing Component Wiki
 
-Repository Signing
+APT repository metadata signing.
 
 ## Component contract
 

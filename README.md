@@ -1,6 +1,6 @@
 # SigmaOS-repository-signing
 
-- **Description:** Repository Signing
+- **Description:** APT repository metadata signing.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~411 non-empty LOC
 - **Tests:** `tests/` present

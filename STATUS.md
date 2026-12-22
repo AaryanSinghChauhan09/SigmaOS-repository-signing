@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Repository Signing
+- **Description:** APT repository metadata signing.
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-repository-signing` · Version `0.1.0` · Kind `package_infra` · Category `Package Infrastructure`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

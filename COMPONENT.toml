@@ -3,7 +3,7 @@ name = "SigmaOS-repository-signing"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Repository Signing"
+description = "APT repository metadata signing."
 upstream = []
 
 [contract]
