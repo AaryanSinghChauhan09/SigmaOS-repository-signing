@@ -4,7 +4,7 @@ Repository Signing
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-repository-signing`
 - **Maturity:** Implemented
 - **Language:** rust
 
